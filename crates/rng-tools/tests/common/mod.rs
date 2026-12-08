@@ -12,10 +12,15 @@
 //! (`setarch -R`), or in a private user and mount namespace with files bound over
 //! `/dev` and `/proc` paths.
 //!
-//! `rngd` cases can also give the case's directory files before the run, and capture what it sends to syslog through a datagram socket bound over
-//! `/dev/log`. In the namespace, the case's directory is also `/tmp`, so absolute
-//! paths in messages are the same on both sides. Daemon cases run in a private pid namespace too, so the daemon's pid
-//! is the same on both sides, and the run lasts until every process in it is done.
+//! `rngd` cases always run in the namespace, with what they send to syslog captured
+//! through a datagram socket bound over `/dev/log` (so none of it reaches the host's
+//! syslog), and can give the case's directory files before the run. In the
+//! namespace, the case's directory is also `/tmp`, so absolute paths in messages are
+//! the same on both sides. Daemon cases run in a private pid namespace too, so the
+//! daemon's pid is the same on both sides, and the run lasts until every process in
+//! it is done; the namespace dies with `unshare` if a run times out. Every process a
+//! run starts is marked in its environment: one still running after the run is
+//! killed, and fails the case.
 //! `Prog::RngdFake` is `rngd` with `RDRAND`, `RDSEED` and `CPUID` replaced by
 //! `tests/tools/fakerdrand.c` on both sides: the C reference rebuilt from its
 //! objects with a patched `rdrand_asm.S` and `rngd_rdrand.c`, and the port built
@@ -456,26 +461,33 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
     for (name, data) in &case.files {
         std::fs::write(dir.join(name), data).unwrap();
     }
-    let syslog_sock = case.syslog.then(|| {
+    // Every rngd run is in the namespace with its syslog captured, so nothing it
+    // does (daemonizing in a case that didn't expect it) reaches the host's syslog.
+    let is_rngd = matches!(case.prog, Prog::Rngd | Prog::RngdFake);
+    let ns_setup = case.namespace.clone().or_else(|| is_rngd.then(String::new));
+    let capture_log = case.syslog || is_rngd;
+    let syslog_sock = capture_log.then(|| {
         let s = std::os::unix::net::UnixDatagram::bind(dir.join("log")).unwrap();
         s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
         s
     });
     let run_as = format!("./{}", case.prog.name());
     let mut cmd;
-    if let Some(setup) = &case.namespace {
+    if let Some(setup) = &ns_setup {
         cmd = Command::new("unshare");
         cmd.args(["--user", "--map-root-user", "--mount"]);
         if case.map_auto {
             cmd.arg("--map-auto");
         }
         if case.pid_ns {
-            cmd.args(["--pid", "--fork", "--mount-proc"]);
+            // --kill-child: if unshare is killed (a timeout), its pid namespace
+            // goes with it.
+            cmd.args(["--pid", "--fork", "--kill-child", "--mount-proc"]);
         }
         cmd.args(["--", "/bin/sh", "-c"]);
         // The case's directory is also /tmp, a path both implementations share.
         let mut script = String::from("mount --bind \"$CASE\" /tmp\n");
-        if case.syslog {
+        if capture_log {
             script.push_str("mount --bind \"$CASE/log\" /dev/log\n");
         }
         script.push_str(setup);
@@ -511,6 +523,8 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
     }
     cmd.current_dir(&dir).env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("LC_ALL", "C");
     cmd.env("CASE", &dir);
+    // Marks every process of this run, for `sweep()`.
+    cmd.env(RUN_MARK, &dir);
     let mut preload = vec![tool_so("fakeclock")];
     if matches!(case.prog, Prog::Rngd | Prog::RngdFake) {
         preload.push(tool_so("fakerandom"));
@@ -677,10 +691,15 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
         if start.elapsed() > RUN_TIMEOUT {
             let _ = child.kill();
             let _ = child.wait();
+            sweep(&dir);
             panic!("{}: {} timed out", case.name, imp.tag());
         }
         std::thread::sleep(Duration::from_millis(5));
     };
+    // A process the run left behind (a daemon outside a pid namespace) would hold
+    // stdout or stderr open and get away: kill it, and fail the case.
+    let left = sweep(&dir);
+    assert!(left == 0, "{}: {}: left {left} process(es) running", case.name, imp.tag());
     feeder.join().unwrap();
     let outcome = Outcome {
         status: match (status.code(), status.signal()) {
@@ -705,6 +724,27 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
 }
 
 /// Where two outputs part, with some context.
+/// The environment variable that marks a run's processes, set to its directory.
+const RUN_MARK: &str = "RNG_TOOLS_DIFFTEST_RUN";
+
+/// Kills every process of ours marked with this run's directory; returns how many.
+fn sweep(dir: &Path) -> usize {
+    let mut mark = format!("{RUN_MARK}=").into_bytes();
+    mark.extend_from_slice(dir.as_os_str().as_encoded_bytes());
+    mark.push(0);
+    let mut n = 0;
+    for e in std::fs::read_dir("/proc").into_iter().flatten().flatten() {
+        let Some(pid) = e.file_name().to_str().and_then(|p| p.parse::<i32>().ok()) else { continue };
+        let Ok(env) = std::fs::read(e.path().join("environ")) else { continue };
+        if env.windows(mark.len()).any(|w| w == mark) {
+            // SAFETY: a process of ours that this run started.
+            unsafe { libc::kill(pid, libc::SIGKILL) };
+            n += 1;
+        }
+    }
+    n
+}
+
 fn first_diff(a: &[u8], b: &[u8]) -> String {
     let at = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
     let line_start = |v: &[u8]| v[..at.min(v.len())].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);

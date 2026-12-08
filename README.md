@@ -23,17 +23,19 @@ for the machine's whole uptime, is the reason for this port.
   same `randstat` output. Upstream quirks are reproduced on purpose and listed in
   QUIRKS.md. Improvements come later, as deliberate changes.
 - **Linux on x86-64 only**, which is what hydra is.
-- **Small and boring:** `libc` as the only outside crate dependency, threads as in C
-  (one per entropy source), and `unsafe` confined to `sys` modules. The C libraries
-  rng-tools already links stay, through FFI:
+- **Small and boring:** `libc` as the only outside crate dependency, one thread as in C
+  (only the sources hydra's build leaves out start threads), and `unsafe` confined to
+  `sys` modules. The C libraries rng-tools already links stay, through FFI:
   - glibc's `argp`, so `--help`, `--usage` and option errors come out byte for byte
   - OpenSSL's libcrypto, for the AES whitening of RDRAND output and the key it uses
   - libcap, for the capabilities kept when dropping privileges
 
 ## Status
 
-Phases 1 and 2 of 3 are done (2026-12-08): `rngd`, `rngtest` and `randstat` are
-complete and match C byte for byte. Phase 3 is the packaging, and installing on hydra.
+All three phases are done (2026-12-08): `rngd`, `rngtest` and `randstat` are complete
+and match C byte for byte, and the ebuild that installs them over Gentoo's has been
+rehearsed on the test VM. Installing on hydra is scottfk's call (see
+[Installing](#installing)).
 
 - **`rngtest` and `randstat`:** 263 cases in 17 differential tests. They cover:
   - options and numbers
@@ -92,6 +94,22 @@ default. At boot it logs:
 
 `/dev/hwrng` is the TPM (`tpm-rng-0`), and the CPU has RDRAND and AES-NI but not RDSEED.
 
+### Installing
+
+[contrib/gentoo](contrib/gentoo) has `sys-apps/rng-tools-6.17_p9999`, also in hydra's
+localrepo. It builds Gentoo's `sys-apps/rng-tools-6.17-r1` as that ebuild does, with
+hydra's USE flags (none), and installs the three Rust programs over C's; the init
+script, `conf.d` file, systemd unit and man pages are Gentoo's. It's a live ebuild
+(`main` of this repository), so it needs `**` keywords, and a mask keeps Gentoo's
+builds from replacing it:
+
+    echo '=sys-apps/rng-tools-6.17_p9999 **' > /etc/portage/package.accept_keywords/rng-tools-rs
+    echo 'sys-apps/rng-tools::gentoo' > /etc/portage/package.mask/rng-tools-rs
+    emerge -1 sys-apps/rng-tools
+    rc-service rngd restart
+
+To go back to C, remove the mask and `emerge -1 =sys-apps/rng-tools-6.17-r1`.
+
 ## Layout
 
 Upstream's code in scope is about 4,400 lines: what the build above compiles into
@@ -148,10 +166,23 @@ everything they do:
 - **Hostile input:** sources that return short reads, errors, end-of-file or
   stuck bytes, a FIFO that closes, oversized and malformed options, and an unreadable or
   missing random device.
-- **Root on a test VM (phase 3):**
-  - the real `/dev/random`
-  - the init script with hydra's configuration
-  - the packaging rehearsal
+- **Root on a test VM:** the packaging rehearsal, with the real `/dev/random` and
+  hydra's configuration. [tools/vm-rngcheck.sh](tools/vm-rngcheck.sh) records:
+  - the installed files, their modes and the libraries they need
+  - the service started at boot, restarted and stopped through OpenRC, with its
+    process, capabilities, pid file, open files and log messages
+  - `rngd` in the foreground feeding the real kernel: with each source alone, the AES
+    path, a missing TPM, a bigger step and watermark, `/dev/urandom` and a missing
+    device as output, test mode, an unbuilt source (the crash), and
+    `--drop-privileges` to `nobody` (keeping only `CAP_SYS_ADMIN`)
+  - `rngtest` on fixed input, good and all zeros, and in pipe mode
+  - `randstat` as root and as `nobody`
+
+  It ran on C (from Gentoo's binary host), on rng-tools-rs (twice, with a reboot
+  between, after which the Rust `rngd` started from the default runlevel), and on C
+  again after going back. The runs are identical apart from two lines: the Rust
+  programs also need `libgcc_s` (Rust's unwinder), and the shell's report of the
+  crash names a different pid.
 
 ## Roadmap
 
@@ -164,10 +195,10 @@ everything they do:
    - the feeding loop and the kernel interface, test mode (`-t`)
    - statistics and signals, daemonizing, the pid file, privilege dropping
    - hostile input
-3. **Packaging:** a Gentoo ebuild, `sys-apps/rng-tools-6.17_p9999` (`contrib/gentoo`,
-   also in localrepo), that builds Gentoo's package and installs the Rust programs over
-   C's. Then a rehearsal on the test VM, installing on hydra (scottfk's call), and adding
-   the package to portwatch.
+3. **Packaging (done, 2026-12-08):** a Gentoo ebuild, `sys-apps/rng-tools-6.17_p9999`
+   (`contrib/gentoo`, also in localrepo), that builds Gentoo's package and installs the
+   Rust programs over C's; a rehearsal on the test VM (above); and portwatch, which now
+   follows `sys-apps/rng-tools` in Gentoo. Installing on hydra is scottfk's call.
 
 Not planned: the sources hydra's build leaves out (`jitter`, `nist`, `pkcs11`, `rtlsdr`,
 `qrypt`) and other architectures' (`darn`, `rndr`). As in C, they stay in the source table, so
