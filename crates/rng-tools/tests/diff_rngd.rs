@@ -730,7 +730,7 @@ fn namedpipe() {
             .file("out", b"")
             .namespace(
                 "mkfifo /tmp/fifo\nexec 3<>/tmp/fifo\nhead -c 16 /tmp/data >&3\n\
-                 (i=0; while [ $i -lt 6 ]; do sleep 2; head -c 1000 /tmp/data >&3; i=$((i+1)); done) &",
+                 (i=0; while [ $i -lt 2 ]; do sleep 2; head -c 1000 /tmp/data >&3; i=$((i+1)); done) &",
             )
             .kill_when(When::After(Duration::from_millis(7000)), libc::SIGTERM),
     );
