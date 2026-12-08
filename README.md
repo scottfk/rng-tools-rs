@@ -34,8 +34,8 @@ for the machine's whole uptime, is the reason for this port.
 
 All three phases are done (2026-12-08): `rngd`, `rngtest` and `randstat` are complete
 and match C byte for byte, and the ebuild that installs them over Gentoo's has been
-rehearsed on the test VM. Installing on hydra is scottfk's call (see
-[Installing](#installing)).
+rehearsed on the test VM. On hydra since 2026-12-08: the Rust `rngd` runs from the
+default runlevel, and its start-up log is C's, line for line.
 
 - **`rngtest` and `randstat`:** 263 cases in 17 differential tests. They cover:
   - options and numbers
@@ -198,7 +198,7 @@ everything they do:
 3. **Packaging (done, 2026-12-08):** a Gentoo ebuild, `sys-apps/rng-tools-6.17_p9999`
    (`contrib/gentoo`, also in localrepo), that builds Gentoo's package and installs the
    Rust programs over C's; a rehearsal on the test VM (above); and portwatch, which now
-   follows `sys-apps/rng-tools` in Gentoo. Installing on hydra is scottfk's call.
+   follows `sys-apps/rng-tools` in Gentoo. On hydra since 2026-12-08.
 
 Not planned: the sources hydra's build leaves out (`jitter`, `nist`, `pkcs11`, `rtlsdr`,
 `qrypt`) and other architectures' (`darn`, `rndr`). As in C, they stay in the source table, so
