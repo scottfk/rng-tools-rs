@@ -4,10 +4,16 @@
 //! One module per upstream file. Everything that calls into C, the kernel or the CPU
 //! is in [`sys`]; the rest is safe Rust.
 
+pub mod entsource;
 pub mod exits;
 pub mod fips;
+pub mod linux;
+pub mod namedpipe;
+pub mod rdrand;
+pub mod rngd;
 pub mod stats;
 pub mod sys;
+pub mod util;
 
 /// The package version, as `VERSION` in the reference's `rng-tools-config.h`.
 pub const VERSION: &str = "6.17";

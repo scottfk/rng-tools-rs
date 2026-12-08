@@ -12,8 +12,17 @@
 //! (`setarch -R`), or in a private user and mount namespace with files bound over
 //! `/dev` and `/proc` paths.
 //!
+//! `rngd` cases can also give the case's directory files before the run, and capture what it sends to syslog through a datagram socket bound over
+//! `/dev/log`. In the namespace, the case's directory is also `/tmp`, so absolute
+//! paths in messages are the same on both sides. Daemon cases run in a private pid namespace too, so the daemon's pid
+//! is the same on both sides, and the run lasts until every process in it is done.
+//! `Prog::RngdFake` is `rngd` with `RDRAND`, `RDSEED` and `CPUID` replaced by
+//! `tests/tools/fakerdrand.c` on both sides: the C reference rebuilt from its
+//! objects with a patched `rdrand_asm.S` and `rngd_rdrand.c`, and the port built
+//! with its `fake-rdrand` feature.
+//!
 //! What's compared: the exit status (or the signal that ended the process), stdout
-//! and stderr. With `DIFFTEST_KEEP=1`, each run's output is kept beside the case's
+//! and stderr, the syslog messages (timestamps blanked) and the files named. With `DIFFTEST_KEEP=1`, each run's output is kept beside the case's
 //! directory as `<case>.c.out`, `<case>.rust.err` and so on.
 //!
 //! # The programs
@@ -67,6 +76,8 @@ impl Impl {
 pub enum Prog {
     Rngtest,
     Randstat,
+    Rngd,
+    RngdFake,
 }
 
 impl Prog {
@@ -74,13 +85,16 @@ impl Prog {
         match self {
             Prog::Rngtest => "rngtest",
             Prog::Randstat => "randstat",
+            Prog::Rngd | Prog::RngdFake => "rngd",
         }
     }
 
     pub fn path(self, imp: Impl) -> PathBuf {
         match (imp, self) {
             (Impl::C, Prog::Randstat) => reference_dir().join("contrib/randstat"),
+            (Impl::C, Prog::RngdFake) => c_fake_rngd(),
             (Impl::C, p) => reference_dir().join(p.name()),
+            (Impl::Rust, Prog::RngdFake) => rust_fake_rngd(),
             (Impl::Rust, p) => rust_bin(p.name()),
         }
     }
@@ -101,6 +115,87 @@ fn rust_bin(name: &str) -> PathBuf {
     workspace_dir().join("target/release").join(name)
 }
 
+/// The port's `rngd` built with the `fake-rdrand` feature, in its own target
+/// directory.
+fn rust_fake_rngd() -> PathBuf {
+    static BUILT: OnceLock<()> = OnceLock::new();
+    let target = workspace_dir().join("target/fake-rdrand");
+    BUILT.get_or_init(|| {
+        let st = Command::new(env!("CARGO"))
+            .args(["build", "--release", "--quiet", "--features", "fake-rdrand", "--bin", "rngd", "--target-dir"])
+            .arg(&target)
+            .current_dir(workspace_dir())
+            .status()
+            .expect("cargo build");
+        assert!(st.success(), "cargo build --features fake-rdrand failed");
+    });
+    target.join("release/rngd")
+}
+
+/// The C reference's `rngd` with the instructions replaced (see the module doc):
+/// linked from the reference build's objects, as its Makefile links `rngd`, with
+/// `rngd_rdrand.c` and `rdrand_asm.S` patched copies.
+fn c_fake_rngd() -> PathBuf {
+    static BUILT: OnceLock<PathBuf> = OnceLock::new();
+    BUILT
+        .get_or_init(|| {
+            let r = reference_dir();
+            let dir = workspace_dir().join("target/difftest/.tools/c-fake-rngd");
+            let _ = std::fs::remove_dir_all(&dir);
+            std::fs::create_dir_all(&dir).unwrap();
+            let tools = manifest_dir().join("tests/tools");
+            let mut c = std::fs::read_to_string(r.join("rngd_rdrand.c")).unwrap();
+            let head = "static void cpuid(unsigned int leaf, unsigned int subleaf, struct cpuid *out)\n{\n";
+            assert_eq!(c.matches(head).count(), 1);
+            c = c.replace(
+                head,
+                &format!("{head}\textern void fake_cpuid(unsigned, unsigned, struct cpuid *);\n\tfake_cpuid(leaf, subleaf, out);\n\treturn;\n"),
+            );
+            std::fs::write(dir.join("rngd_rdrand.c"), c).unwrap();
+            let mut a = std::fs::read_to_string(r.join("rdrand_asm.S")).unwrap();
+            for (insn, stub) in
+                [("rdrand\t%rdx", "fake_rdrand_rdx"), ("rdseed\t%rax", "fake_rdseed_rax"), ("rdrand\t%rax", "fake_rdrand_rax")]
+            {
+                assert_eq!(a.matches(insn).count(), 1, "{insn}");
+                a = a.replace(insn, &format!("call\t{stub}"));
+            }
+            std::fs::write(dir.join("rdrand_asm.S"), a).unwrap();
+            use std::ffi::OsString;
+            let cc = |args: Vec<OsString>| {
+                let st = Command::new("cc").args(&args).current_dir(&dir).status().expect("cc");
+                assert!(st.success(), "cc {args:?}");
+            };
+            let os = |v: &[&str]| v.iter().map(OsString::from).collect::<Vec<_>>();
+            let inc = format!("-I{}", r.display());
+            let mut v = os(&["-DHAVE_CONFIG_H", &inc, "-pthread", "-O3", "-pipe", "-march=native", "-c", "rngd_rdrand.c"]);
+            cc(std::mem::take(&mut v));
+            cc(os(&["-O3", "-pipe", "-march=native", "-c", "rdrand_asm.S"]));
+            let mut v = os(&["-c"]);
+            v.push(tools.join("fakerdrand_stub.S").into());
+            cc(v);
+            let mut v = os(&["-O2", "-c"]);
+            v.push(tools.join("fakerdrand.c").into());
+            cc(v);
+            let objs = [
+                "rngd-rngd.o",
+                "rngd-rngd_entsource.o",
+                "rngd-rngd_linux.o",
+                "rngd-util.o",
+                "rngd-ossl_helpers.o",
+                "rngd-rngd_namedpipe.o",
+            ];
+            let mut link: Vec<std::ffi::OsString> = ["-pthread", "-O3", "-o", "rngd"].iter().map(Into::into).collect();
+            link.extend(objs.iter().map(|o| r.join(o).into_os_string()));
+            link.extend(["rngd_rdrand.o", "rdrand_asm.o", "fakerdrand_stub.o", "fakerdrand.o"].iter().map(Into::into));
+            link.push(r.join("librngd.a").into_os_string());
+            link.extend(["-lssl", "-lcrypto", "-lcap"].iter().map(Into::into));
+            let st = Command::new("cc").args(&link).current_dir(&dir).status().expect("cc");
+            assert!(st.success(), "linking the C fake rngd");
+            dir.join("rngd")
+        })
+        .clone()
+}
+
 /// A shared object built from `tests/tools/<name>.c`, once, into
 /// `target/difftest/.tools` (atomically, as several test binaries may race).
 pub fn tool_so(name: &str) -> PathBuf {
@@ -118,6 +213,7 @@ pub fn tool_so(name: &str) -> PathBuf {
             .arg(&tmp)
             .arg(&src)
             .arg("-ldl")
+            .arg("-Wno-unused-result")
             .status()
             .expect("cc");
         assert!(st.success(), "building {}", src.display());
@@ -169,6 +265,36 @@ pub struct Case {
     /// Run in a private user (mapped to root) and mount namespace, after this shell
     /// script sets it up (`$CASE` is the case's directory).
     pub namespace: Option<String>,
+    /// In the namespace, map the user's subordinate ids too (as uids and gids 1 and
+    /// up), so `setgroups()` and other ids work.
+    pub map_auto: bool,
+    /// Files put in the case's directory first.
+    pub files: Vec<(String, Vec<u8>)>,
+    /// Files of the case's directory compared afterwards (missing: compared as such).
+    pub compare: Vec<String>,
+    /// Capture syslog (needs the namespace).
+    pub syslog: bool,
+    /// A private pid namespace: the run lasts until every process in it is gone.
+    /// (`unshare` ignores `SIGTERM` and `SIGINT` then: [`Case::kill_when`] doesn't
+    /// reach the program.)
+    pub pid_ns: bool,
+    /// Send a signal when a condition holds.
+    pub kill_when: Option<(When, i32)>,
+    /// Remove a file of the case's directory when a condition holds.
+    pub remove_when: Option<(When, String)>,
+    /// The run is cut short at a time that isn't the same on both sides (a signal
+    /// while it's busy): stderr, syslog and the files are compared up to where the
+    /// shorter ends.
+    pub cut: bool,
+}
+
+/// When to send [`Case::kill_when`]'s signal.
+#[derive(Debug, Clone)]
+pub enum When {
+    /// This long after the start.
+    After(Duration),
+    /// Once the case's file has at least this many bytes (then after a pause).
+    FileAtLeast(String, u64),
 }
 
 impl Case {
@@ -182,6 +308,14 @@ impl Case {
             env: Vec::new(),
             no_aslr: false,
             namespace: None,
+            map_auto: false,
+            files: Vec::new(),
+            compare: Vec::new(),
+            syslog: false,
+            pid_ns: false,
+            kill_when: None,
+            remove_when: None,
+            cut: false,
         }
     }
 
@@ -218,6 +352,61 @@ impl Case {
         self.namespace = Some(setup.into());
         self
     }
+
+    /// A file put in the case's directory before the run.
+    pub fn file(mut self, name: &str, data: &[u8]) -> Case {
+        self.files.push((name.into(), data.to_vec()));
+        self
+    }
+
+    pub fn compare(mut self, names: &[&str]) -> Case {
+        self.compare.extend(names.iter().map(|n| n.to_string()));
+        self
+    }
+
+    pub fn map_auto(mut self) -> Case {
+        self.map_auto = true;
+        self
+    }
+
+    /// Capture syslog; runs in the namespace.
+    pub fn syslog(mut self) -> Case {
+        self.syslog = true;
+        if self.namespace.is_none() {
+            self.namespace = Some(String::new());
+        }
+        self
+    }
+
+    /// A private pid namespace (and the mount and user namespaces).
+    pub fn pid_ns(mut self) -> Case {
+        self.pid_ns = true;
+        if self.namespace.is_none() {
+            self.namespace = Some(String::new());
+        }
+        self
+    }
+
+    pub fn kill_when(mut self, w: When, sig: i32) -> Case {
+        self.kill_when = Some((w, sig));
+        self
+    }
+
+    pub fn remove_when(mut self, w: When, file: &str) -> Case {
+        self.remove_when = Some((w, file.into()));
+        self
+    }
+
+    /// See [`Case::cut`].
+    pub fn cut(mut self) -> Case {
+        self.cut = true;
+        self
+    }
+
+    pub fn prog(mut self, p: Prog) -> Case {
+        self.prog = p;
+        self
+    }
 }
 
 /// What a run did.
@@ -227,11 +416,24 @@ pub struct Outcome {
     pub status: String,
     pub stdout: Vec<u8>,
     pub stderr: Vec<u8>,
+    /// The syslog messages, one per line, timestamps replaced by `TIMESTAMP`.
+    pub syslog: Vec<u8>,
+    /// The compared files' contents (`None`: missing).
+    pub files: Vec<(String, Option<Vec<u8>>)>,
 }
 
 impl Outcome {
     pub fn stderr_str(&self) -> String {
         String::from_utf8_lossy(&self.stderr).into_owned()
+    }
+
+    pub fn syslog_str(&self) -> String {
+        String::from_utf8_lossy(&self.syslog).into_owned()
+    }
+
+    /// A compared file's contents.
+    pub fn file(&self, name: &str) -> Option<&[u8]> {
+        self.files.iter().find(|(n, _)| n == name).and_then(|(_, d)| d.as_deref())
     }
 }
 
@@ -251,12 +453,46 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
     // argp prints in some messages) is the same for both implementations.
     let link = dir.join(case.prog.name());
     std::os::unix::fs::symlink(&prog, &link).unwrap();
+    for (name, data) in &case.files {
+        std::fs::write(dir.join(name), data).unwrap();
+    }
+    let syslog_sock = case.syslog.then(|| {
+        let s = std::os::unix::net::UnixDatagram::bind(dir.join("log")).unwrap();
+        s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+        s
+    });
     let run_as = format!("./{}", case.prog.name());
     let mut cmd;
     if let Some(setup) = &case.namespace {
         cmd = Command::new("unshare");
-        cmd.args(["--user", "--map-root-user", "--mount", "--", "/bin/sh", "-c"]);
-        cmd.arg(format!("{setup}\nexec \"$@\""));
+        cmd.args(["--user", "--map-root-user", "--mount"]);
+        if case.map_auto {
+            cmd.arg("--map-auto");
+        }
+        if case.pid_ns {
+            cmd.args(["--pid", "--fork", "--mount-proc"]);
+        }
+        cmd.args(["--", "/bin/sh", "-c"]);
+        // The case's directory is also /tmp, a path both implementations share.
+        let mut script = String::from("mount --bind \"$CASE\" /tmp\n");
+        if case.syslog {
+            script.push_str("mount --bind \"$CASE/log\" /dev/log\n");
+        }
+        script.push_str(setup);
+        if case.pid_ns {
+            // Run it (unless the setup does), then wait for the daemon: until sh
+            // (pid 1) is alone (the glob is the shell's own, so nothing else runs
+            // while it's taken).
+            if !setup.contains("\"$@\"") {
+                script.push_str("\n\"$@\"");
+            }
+            script.push_str(
+                "\nst=$?\nwhile :; do set -- /proc/[0-9]*; [ $# -le 1 ] && break; sleep 0.02; done\nexit $st",
+            );
+        } else {
+            script.push_str("\nexec \"$@\"");
+        }
+        cmd.arg(script);
         cmd.arg("sh");
         if case.no_aslr {
             cmd.args(["setarch", "-R"]);
@@ -275,7 +511,14 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
     }
     cmd.current_dir(&dir).env_clear().env("PATH", "/usr/bin:/bin:/usr/sbin:/sbin").env("LC_ALL", "C");
     cmd.env("CASE", &dir);
-    cmd.env("LD_PRELOAD", tool_so("fakeclock"));
+    let mut preload = vec![tool_so("fakeclock")];
+    if matches!(case.prog, Prog::Rngd | Prog::RngdFake) {
+        preload.push(tool_so("fakerandom"));
+    }
+    if case.prog == Prog::RngdFake {
+        preload.push(tool_so("fakerdrand"));
+    }
+    cmd.env("LD_PRELOAD", preload.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join(" "));
     for (k, v) in &case.env {
         cmd.env(k, v);
     }
@@ -368,9 +611,68 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
         v
     });
     let start = Instant::now();
+    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let syslog_reader = syslog_sock.map(|s| {
+        let done = done.clone();
+        std::thread::spawn(move || {
+            let mut out = Vec::new();
+            let mut buf = vec![0u8; 65536];
+            let mut quiet_since_done = 0;
+            loop {
+                match s.recv(&mut buf) {
+                    Ok(n) => {
+                        let mut m = buf[..n].to_vec();
+                        // "<pri>Mmm dd hh:mm:ss ident: msg": blank the timestamp.
+                        if let Some(gt) = m.iter().position(|&c| c == b'>')
+                            && m.len() >= gt + 16
+                        {
+                            m.splice(gt + 1..gt + 16, b"TIMESTAMP".iter().copied());
+                        }
+                        out.extend_from_slice(&m);
+                        if !m.ends_with(b"\n") {
+                            out.push(b'\n');
+                        }
+                    }
+                    Err(_) => {
+                        if done.load(std::sync::atomic::Ordering::SeqCst) {
+                            quiet_since_done += 1;
+                            if quiet_since_done > 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+            out
+        })
+    });
+    let mut killed = false;
+    let mut removed = false;
+    let holds = |w: &When| match w {
+        When::After(d) => start.elapsed() >= *d,
+        When::FileAtLeast(f, n) => {
+            std::fs::metadata(dir.join(f)).map(|m| m.len() >= *n).unwrap_or(false) && {
+                std::thread::sleep(Duration::from_millis(100));
+                true
+            }
+        }
+    };
     let status = loop {
         if let Some(st) = child.try_wait().unwrap() {
             break st;
+        }
+        if let (Some((w, f)), false) = (&case.remove_when, removed)
+            && holds(w)
+        {
+            let _ = std::fs::remove_file(dir.join(f));
+            removed = true;
+        }
+        if let (Some((w, sig)), false) = (&case.kill_when, killed)
+            && holds(w)
+        {
+            // SAFETY: signaling our own child.
+            unsafe { libc::kill(pid, *sig) };
+            killed = true;
         }
         if start.elapsed() > RUN_TIMEOUT {
             let _ = child.kill();
@@ -388,6 +690,11 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
         },
         stdout: out_reader.join().unwrap(),
         stderr: err_reader.join().unwrap(),
+        syslog: {
+            done.store(true, std::sync::atomic::Ordering::SeqCst);
+            syslog_reader.map(|t| t.join().unwrap()).unwrap_or_default()
+        },
+        files: case.compare.iter().map(|f| (f.clone(), std::fs::read(dir.join(f)).ok())).collect(),
     };
     if std::env::var_os("DIFFTEST_KEEP").is_some() {
         let base = case_dir(&case.name);
@@ -395,6 +702,23 @@ pub fn run(case: &Case, imp: Impl) -> Outcome {
         std::fs::write(base.with_extension(format!("{}.err", imp.tag())), &outcome.stderr).unwrap();
     }
     outcome
+}
+
+/// Where two outputs part, with some context.
+fn first_diff(a: &[u8], b: &[u8]) -> String {
+    let at = a.iter().zip(b).position(|(x, y)| x != y).unwrap_or(a.len().min(b.len()));
+    let line_start = |v: &[u8]| v[..at.min(v.len())].iter().rposition(|&c| c == b'\n').map_or(0, |i| i + 1);
+    let ctx = |v: &[u8]| {
+        let s = line_start(v).saturating_sub(300);
+        String::from_utf8_lossy(&v[s..(at + 300).min(v.len())]).into_owned()
+    };
+    format!(
+        "first difference at byte {at} (lengths {} and {})\n--- C\n{}\n--- Rust\n{}",
+        a.len(),
+        b.len(),
+        ctx(a),
+        ctx(b)
+    )
 }
 
 fn show(b: &[u8]) -> String {
@@ -413,8 +737,56 @@ pub fn check(case: Case) -> Outcome {
         show(&c.stderr),
         show(&r.stderr)
     );
-    assert!(c.stderr == r.stderr, "{}: stderr\n--- C\n{}\n--- Rust\n{}", case.name, show(&c.stderr), show(&r.stderr));
+    // A cut run's messages: the lines after the work (from the first "Shutting
+    // down") must match exactly; before them, up to where the shorter ends.
+    if case.cut {
+        let split = |v: &[u8]| -> (Vec<u8>, Vec<u8>) {
+            let text = String::from_utf8_lossy(v);
+            match text.find("Shutting down") {
+                Some(i) => {
+                    let start = text[..i].rfind('\n').map_or(0, |j| j + 1);
+                    (v[..start].to_vec(), v[start..].to_vec())
+                }
+                None => (v.to_vec(), Vec::new()),
+            }
+        };
+        for (what, cv, rv) in [("stderr", &c.stderr, &r.stderr), ("syslog", &c.syslog, &r.syslog)] {
+            let ((ch, ct), (rh, rt)) = (split(cv), split(rv));
+            assert!(ct == rt, "{}: {what} at the end: {}", case.name, first_diff(&ct, &rt));
+            let n = ch.len().min(rh.len());
+            assert!(ch[..n] == rh[..n], "{}: {what}: {}", case.name, first_diff(&ch, &rh));
+        }
+    }
+    // Up to where the shorter ends, for a cut run.
+    let cut = |a: &[u8], b: &[u8]| -> (Vec<u8>, Vec<u8>) {
+        if case.cut {
+            let n = a.len().min(b.len());
+            (a[..n].to_vec(), b[..n].to_vec())
+        } else {
+            (a.to_vec(), b.to_vec())
+        }
+    };
+    if !case.cut {
+        assert!(c.stderr == r.stderr, "{}: stderr: {}", case.name, first_diff(&c.stderr, &r.stderr));
+        assert!(c.syslog == r.syslog, "{}: syslog: {}", case.name, first_diff(&c.syslog, &r.syslog));
+    }
     assert!(c.stdout == r.stdout, "{}: stdout\n--- C\n{}\n--- Rust\n{}", case.name, show(&c.stdout), show(&r.stdout));
+    for ((name, cf), (_, rf)) in c.files.iter().zip(&r.files) {
+        let (cf, rf) = match (cf, rf) {
+            (Some(a), Some(b)) => {
+                let (a, b) = cut(a, b);
+                (Some(a), Some(b))
+            }
+            _ => (cf.clone(), rf.clone()),
+        };
+        assert!(
+            cf == rf,
+            "{}: file {name}\n--- C\n{}\n--- Rust\n{}",
+            case.name,
+            cf.as_deref().map_or("(missing)".into(), show),
+            rf.as_deref().map_or("(missing)".into(), show)
+        );
+    }
     c
 }
 
