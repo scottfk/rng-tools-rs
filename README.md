@@ -32,8 +32,20 @@ for the machine's whole uptime, is the reason for this port.
 
 ## Status
 
-Not started: this is the plan (2026-12-08). The reference is built and checked against
-the installed package (below); the code starts with phase 1.
+Phase 1 of 3 is done (2026-12-08): `rngtest` and `randstat` are complete and match C
+byte for byte, statistics and timings included. `rngd` is phase 2.
+
+- **Tests:** 263 cases in 17 differential tests. They cover options and numbers,
+  every FIPS test failing alone and with the others, blocks that sit exactly on each
+  test's limits and one past them, statistics with steady, mixed and backwards clocks,
+  pipe mode, signals, and input and output errors. `randstat` is tested with
+  `/dev/random` missing, replaced by a file, `/dev/null`, a directory or
+  `/dev/urandom`.
+- **Mutation check:** 16 of 20 changes to the port are caught. The other four can't
+  change what the program does.
+- **Quirks:** nine upstream quirks are listed in QUIRKS.md, among them an uninitialized
+  `int` behind empty option numbers, and long runs that escape the test by straddling
+  two blocks.
 
 The reference is the `rng-tools-6.17` release tarball (GitHub's archive of tag `v6.17`),
 with `sys-apps/rng-tools-6.17-r1`'s `src_prepare` (a sed on a test script; the ebuild
@@ -87,7 +99,9 @@ everything they do:
 - **Unprivileged, on the host,** in a private user and mount namespace:
   - **`rngtest`** reads stdin and writes statistics and blocks, so it is compared
     directly: good, biased, stuck and short input, every FIPS test failing on its own,
-    pipe mode, and block and timed statistics.
+    blocks exactly on each test's limits, pipe mode, and block and timed statistics.
+    A preloaded fake `gettimeofday()` (`tests/tools/fakeclock.c`) makes the timings
+    the same on both sides.
   - **`rngd`** runs with a file or FIFO as `/dev/hwrng`, a named pipe source, and fake
     `/proc/sys/kernel/random/*` files bound over the real ones.
     - **The kernel interface** (`RNDADDENTROPY`, `RNDGETENTCNT` and `poll()` on the
@@ -111,7 +125,7 @@ everything they do:
 
 ## Roadmap
 
-1. **Groundwork, `rngtest` and `randstat`:** the workspace, the reference harness, `argp`
+1. **Groundwork, `rngtest` and `randstat` (done, 2026-12-08):** the workspace, the reference harness, `argp`
    through FFI, `fips.c` and `stats.c`, then `rngtest` and `randstat` complete.
 2. **`rngd`:**
    - the options and `-O` parsing, the source table and `-l`
