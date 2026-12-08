@@ -2,6 +2,7 @@
 # build-reference.sh - build upstream C rngd and rngtest as Gentoo builds them, for the differential tests
 #
 # 20261208 - Created by Claude (claude.ai, Anthropic) - scottfk
+# 20261208 - Build contrib/randstat too - Claude - scottfk
 #
 # Usage: tools/build-reference.sh [DIR]
 #
@@ -14,7 +15,8 @@
 #
 # The build follows the ebuild for hydra's USE flags (none set: no jitterentropy,
 # nistbeacon, pkcs11, qrypt, rtlsdr): eautoreconf, econf's paths, and hydra's
-# CFLAGS/LDFLAGS. It is built in the source tree (DIR/rngd, DIR/rngtest); the
+# CFLAGS/LDFLAGS. It is built in the source tree (DIR/rngd, DIR/rngtest,
+# DIR/contrib/randstat); the
 # build products are kept out of git through DIR/.git/info/exclude.
 
 set -euo pipefail
@@ -46,7 +48,7 @@ if [[ ! -f $dir/configure.ac ]]; then
 	git "${git_id[@]}" tag -a "gentoo-$pvr" -m "sys-apps/rng-tools-$pvr sources"
 fi
 cd "$dir"
-if [[ ! -f rngd ]]; then
+if [[ ! -f Makefile ]]; then
 	# Build products, so git status stays clean.
 	cat > .git/info/exclude <<'EXCL'
 *.o
@@ -69,6 +71,7 @@ ar-lib
 /rngtest
 /rngd.8
 /rngtest.1
+contrib/randstat
 tests/*.log
 tests/*.trs
 EXCL
@@ -84,4 +87,5 @@ EXCL
 		--disable-jitterentropy --without-nistbeacon --without-pkcs11 --without-rtlsdr --without-qrypt
 fi
 make -s -j"$(nproc)" rngd rngtest rngd.8 rngtest.1 >/dev/null
-echo "reference: $dir/rngd $dir/rngtest"
+make -s -C contrib randstat >/dev/null
+echo "reference: $dir/rngd $dir/rngtest $dir/contrib/randstat"
