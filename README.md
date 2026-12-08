@@ -1,0 +1,135 @@
+# rng-tools-rs
+
+A drop-in port/reimplementation, in Rust, of [rng-tools](https://github.com/nhorman/rng-tools)'
+entropy daemon `rngd`, its FIPS 140-2 checker `rngtest`, and the small `randstat`
+helper. Currently just something fun for me to tinker with in Claude, and the follow-on
+to [chrony-rs](https://github.com/scottfk/chrony-rs),
+[fuse-rs](https://github.com/scottfk/fuse-rs) and the ports before them.
+
+`rngd` runs as root from boot. It reads random bytes from hardware sources (on hydra,
+the TPM's `/dev/hwrng` and the CPU's RDRAND instruction), runs them through the FIPS
+140-2 tests, and hands the bytes that pass to the kernel's random pool with
+`RNDADDENTROPY`, crediting the kernel with entropy. It keeps `CAP_SYS_ADMIN` for that
+ioctl. A source that misbehaves, or a bug in the checks, could feed the kernel's pool
+predictable bytes and claim they're random. That trust, and the daemon running as root
+for the machine's whole uptime, is the reason for this port.
+
+## Goals
+
+- **Drop-in compatible with rng-tools 6.17** (Gentoo's `sys-apps/rng-tools`), as built
+  for hydra: the same command lines and `-O source:key:value` options, the same
+  messages on stderr and syslog, exit statuses, pid file, the same bytes and entropy
+  credits passed to the kernel, the same `rngtest` statistics and pipe output, and the
+  same `randstat` output. Upstream quirks are reproduced on purpose and listed in
+  QUIRKS.md. Improvements come later, as deliberate changes.
+- **Linux on x86-64 only**, which is what hydra is.
+- **Small and boring:** `libc` as the only outside crate dependency, threads as in C
+  (one per entropy source), and `unsafe` confined to `sys` modules. The C libraries
+  rng-tools already links stay, through FFI:
+  - glibc's `argp`, so `--help`, `--usage` and option errors come out byte for byte
+  - OpenSSL's libcrypto, for the AES whitening of RDRAND output and the key it uses
+  - libcap, for the capabilities kept when dropping privileges
+
+## Status
+
+Not started: this is the plan (2026-12-08). The reference is built and checked against
+the installed package (below); the code starts with phase 1.
+
+The reference is the `rng-tools-6.17` release tarball (GitHub's archive of tag `v6.17`),
+with `sys-apps/rng-tools-6.17-r1`'s `src_prepare` (a sed on a test script; the ebuild
+applies no patches), built as the ebuild builds it
+([tools/build-reference.sh](tools/build-reference.sh)): `eautoreconf`, then `econf`
+with hydra's USE flags, which are none of them:
+
+- `--disable-jitterentropy --without-nistbeacon --without-pkcs11 --without-rtlsdr
+  --without-qrypt`
+- hydra's CFLAGS (`-O3 -pipe -march=native`) and LDFLAGS
+
+On x86-64 that compiles in the `hwrng`, `tpm` (disabled by default), `rdrand` and
+`namedpipe` sources; `darn` and `rndr` are other architectures'. The reference's
+`rngd` and `rngtest` need the same libraries (`NEEDED`) and import the same symbols as
+the installed ones.
+
+### How hydra uses it
+
+`rngd` is in the default runlevel, started by Gentoo's init script as `rngd --pid-file
+/run/rngd.pid --background`. `/etc/conf.d/rngd` sets nothing, so every source is at its
+default. At boot it logs:
+
+    [hwrng ]: Initialized
+    [rdrand]: Enabling RDRAND rng support
+    [rdrand]: Initialized
+    [namedpipe]: Initialization Failed
+
+`/dev/hwrng` is the TPM (`tpm-rng-0`), and the CPU has RDRAND and AES-NI but not RDSEED.
+
+## Layout
+
+Upstream's code in scope is about 4,400 lines: what the build above compiles into
+`rngd`, `rngtest` and `randstat`. The plan is one workspace:
+
+| Path | What |
+|---|---|
+| `crates/rng-tools/src/bin/rngd.rs` | `rngd.c` |
+| `crates/rng-tools/src/bin/rngtest.rs` | `rngtest.c` |
+| `crates/rng-tools/src/bin/randstat.rs` | `contrib/randstat.c` |
+| `crates/rng-tools/src/` | one module per upstream file (`fips`, `stats`, `util`, `rngd_linux`, `rngd_entsource`, `rngd_rdrand`, `rngd_namedpipe`...) |
+| `crates/rng-tools/src/sys/` | every call into C or the CPU: `argp`, libcrypto, libcap, the random-device ioctls, RDRAND and CPUID |
+| `crates/rng-tools/tests/` | differential tests and the harness |
+| `contrib/gentoo/` | the ebuild, `sys-apps/rng-tools-6.17_p9999` |
+| `tools/` | the reference build and the VM rehearsal's check |
+
+## Testing
+
+Each test runs the C reference and the port side by side on the same input and compares
+everything they do:
+
+- **Unprivileged, on the host,** in a private user and mount namespace:
+  - **`rngtest`** reads stdin and writes statistics and blocks, so it is compared
+    directly: good, biased, stuck and short input, every FIPS test failing on its own,
+    pipe mode, and block and timed statistics.
+  - **`rngd`** runs with a file or FIFO as `/dev/hwrng`, a named pipe source, and fake
+    `/proc/sys/kernel/random/*` files bound over the real ones.
+    - **The kernel interface** (`RNDADDENTROPY`, `RNDGETENTCNT` and `poll()` on the
+      random device) goes through a small preloaded shim. The shim logs every call, and
+      the bytes and entropy count it carries, instead of passing them to the kernel.
+    - **RDRAND and RDSEED** are CPU instructions, so they can't be intercepted. Each side
+      gets a test build where the instruction is a deterministic stream. For C that's a
+      stand-in for `rdrand_asm.S`; for the port it's a test-only module behind the same
+      functions. The AES whitening still runs for real.
+
+    The comparison covers what's fed to the kernel, the messages, the statistics on
+    `SIGUSR1`, shutting down on `SIGTERM`, and exit status.
+- **Hostile input:** sources that return short reads, errors, end-of-file or
+  stuck bytes, a FIFO that closes, oversized and malformed options, and an unreadable or
+  missing random device.
+- **Root on a test VM:**
+  - the real `/dev/random` and capabilities
+  - `--drop-privileges`
+  - the init script with hydra's configuration
+  - the packaging rehearsal
+
+## Roadmap
+
+1. **Groundwork, `rngtest` and `randstat`:** the workspace, the reference harness, `argp`
+   through FFI, `fips.c` and `stats.c`, then `rngtest` and `randstat` complete.
+2. **`rngd`:**
+   - the options and `-O` parsing, the source table and `-l`
+   - the `hwrng`, `tpm`, `rdrand` (with the libcrypto AES whitening) and `namedpipe`
+     sources
+   - the feeding loop and the kernel interface, test mode (`-t`)
+   - statistics and signals, daemonizing, the pid file, privilege dropping
+   - hostile input
+3. **Packaging:** a Gentoo ebuild, `sys-apps/rng-tools-6.17_p9999` (`contrib/gentoo`,
+   also in localrepo), that builds Gentoo's package and installs the Rust programs over
+   C's. Then a rehearsal on the test VM, installing on hydra (scottfk's call), and adding
+   the package to portwatch.
+
+Not planned: the sources hydra's build leaves out (`jitter`, `nist`, `pkcs11`, `rtlsdr`,
+`qrypt`) and other architectures' (`darn`, `rndr`). As in C, they stay in the source table, so
+`-l`, `-n` and `-x` know them, and whatever C does when one is asked for is reproduced.
+
+## License
+
+GPL-2.0-only, as rng-tools (see [LICENSE](LICENSE), upstream's `COPYING`): most of
+upstream is GPL-2.0-or-later, but `rngd_rdrand.c` is version 2 only.
