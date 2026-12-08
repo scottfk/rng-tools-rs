@@ -134,6 +134,12 @@ pub fn set_program(version: &'static CStr, bug_address: &'static CStr, err_exit_
     }
 }
 
+/// Only `argp_program_bug_address`, for a program that leaves the others alone.
+pub fn set_bug_address(bug_address: &'static CStr) {
+    // SAFETY: glibc's variable, set before any argp call, from the only thread.
+    unsafe { argp_program_bug_address = bug_address.as_ptr() };
+}
+
 /// `argp_parse(&argp, argc, argv, 0, 0, input)`, with `parser` as the parsing
 /// function. glibc handles `--help`, `--usage`, `--version` and errors itself.
 pub fn parse(args: Args, options: &[Opt], doc: &'static CStr, parser: &mut Callback<'_>) -> c_int {

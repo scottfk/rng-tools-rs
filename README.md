@@ -32,20 +32,37 @@ for the machine's whole uptime, is the reason for this port.
 
 ## Status
 
-Phase 1 of 3 is done (2026-12-08): `rngtest` and `randstat` are complete and match C
-byte for byte, statistics and timings included. `rngd` is phase 2.
+Phases 1 and 2 of 3 are done (2026-12-08): `rngd`, `rngtest` and `randstat` are
+complete and match C byte for byte. Phase 3 is the packaging, and installing on hydra.
 
-- **Tests:** 263 cases in 17 differential tests. They cover options and numbers,
-  every FIPS test failing alone and with the others, blocks that sit exactly on each
-  test's limits and one past them, statistics with steady, mixed and backwards clocks,
-  pipe mode, signals, and input and output errors. `randstat` is tested with
-  `/dev/random` missing, replaced by a file, `/dev/null`, a directory or
-  `/dev/urandom`.
-- **Mutation check:** 16 of 20 changes to the port are caught. The other four can't
-  change what the program does.
-- **Quirks:** nine upstream quirks are listed in QUIRKS.md, among them an uninitialized
-  `int` behind empty option numbers, and long runs that escape the test by straddling
-  two blocks.
+- **`rngtest` and `randstat`:** 263 cases in 17 differential tests. They cover:
+  - options and numbers
+  - every FIPS test failing alone and with the others
+  - blocks that sit exactly on each test's limits and one past them
+  - statistics with steady, mixed and backwards clocks
+  - pipe mode, signals, and input and output errors
+  - `randstat` with `/dev/random` missing, replaced by a file, `/dev/null`, a directory
+    or `/dev/urandom`
+
+  Mutation check: 16 of 20 changes caught; the other four can't change behavior.
+- **`rngd`:** 390 cases in 20 differential tests. They cover:
+  - every option and its numbers, and `-O`, `-x`, `-n` and `-l` with each source
+  - FIPS failures, retries and disabling, and the failure credit
+  - the mixing into the kernel, with each kind of answer from the ioctls
+  - the pool size and watermark files
+  - test mode's statistics and forced reseeds
+  - daemon mode, with syslog and the pid file
+  - privilege dropping, signals
+  - the `tpm`, `namedpipe` and `rdrand` sources, including RDSEED and the AES path
+
+  Mutation check: 39 of 46 changes caught. Six of the rest can't change behavior,
+  and one is a race no test can set up.
+- **Quirks:** 29 upstream quirks are listed in QUIRKS.md. Among them:
+  - an uninitialized `int` behind empty option numbers
+  - long runs that escape the FIPS test by straddling two blocks
+  - a crash when a source the build lacks is enabled
+  - a `namedpipe` hang that only `SIGKILL` ends
+  - an AES "whitening" that hands out plain RDRAND output
 
 The reference is the `rng-tools-6.17` release tarball (GitHub's archive of tag `v6.17`),
 with `sys-apps/rng-tools-6.17-r1`'s `src_prepare` (a sed on a test script; the ebuild
@@ -85,7 +102,7 @@ Upstream's code in scope is about 4,400 lines: what the build above compiles int
 | `crates/rng-tools/src/bin/rngd.rs` | `rngd.c` |
 | `crates/rng-tools/src/bin/rngtest.rs` | `rngtest.c` |
 | `crates/rng-tools/src/bin/randstat.rs` | `contrib/randstat.c` |
-| `crates/rng-tools/src/` | one module per upstream file (`fips`, `stats`, `util`, `rngd_linux`, `rngd_entsource`, `rngd_rdrand`, `rngd_namedpipe`...) |
+| `crates/rng-tools/src/` | one module per upstream file: `fips`, `stats`, `rngd` (`rngd.h`), `entsource`, `linux`, `namedpipe`, `rdrand` (with `ossl_helpers.c`), `util`, `exits` |
 | `crates/rng-tools/src/sys/` | every call into C or the CPU: `argp`, libcrypto, libcap, the random-device ioctls, RDRAND and CPUID |
 | `crates/rng-tools/tests/` | differential tests and the harness |
 | `contrib/gentoo/` | the ebuild, `sys-apps/rng-tools-6.17_p9999` |
@@ -102,24 +119,37 @@ everything they do:
     blocks exactly on each test's limits, pipe mode, and block and timed statistics.
     A preloaded fake `gettimeofday()` (`tests/tools/fakeclock.c`) makes the timings
     the same on both sides.
-  - **`rngd`** runs with a file or FIFO as `/dev/hwrng`, a named pipe source, and fake
-    `/proc/sys/kernel/random/*` files bound over the real ones.
-    - **The kernel interface** (`RNDADDENTROPY`, `RNDGETENTCNT` and `poll()` on the
-      random device) goes through a small preloaded shim. The shim logs every call, and
-      the bytes and entropy count it carries, instead of passing them to the kernel.
-    - **RDRAND and RDSEED** are CPU instructions, so they can't be intercepted. Each side
-      gets a test build where the instruction is a deterministic stream. For C that's a
-      stand-in for `rdrand_asm.S`; for the port it's a test-only module behind the same
-      functions. The AES whitening still runs for real.
+  - **`rngd`** runs with files, FIFOs and devices as its sources and a regular file as
+    its output. Where `RNDADDENTROPY` fails with `ENOTTY`, `rngd` writes the mixed data
+    plainly, and the file is compared.
+    - **System files:** `/proc/sys/kernel/random/*`, `rng_available`, `/dev/tpm0`,
+      `/etc/passwd` and `/etc/group` are files bound over the real ones.
+    - **Syslog:** a daemon's syslog is captured through a socket bound over
+      `/dev/log`, in a private pid namespace.
+    - **Privileges:** `--drop-privileges` runs in a user namespace with the
+      subordinate ids mapped (`unshare --map-auto`).
+    - **The kernel interface** (`RNDADDENTROPY`, `RNDGETENTCNT` and `poll()`) goes
+      through a preloaded shim (`tests/tools/fakerandom.c`) where a case needs the
+      ioctls to work. It logs every call, with the bytes and entropy count, and answers
+      as the case asks.
+    - **Test mode and reseeds:** `alarm()` becomes a countdown in `read()` calls, and
+      the monotonic clock a fixed step (`fakeclock.c`). So test mode's statistics and
+      forced reseeds happen at the same point on both sides.
+    - **RDRAND, RDSEED and CPUID** are instructions, so they can't be intercepted.
+      Each side gets a test build where they're deterministic stand-ins
+      (`fakerdrand.c`). For C, it's the reference's objects relinked with a copy of
+      `rdrand_asm.S` that calls the stand-ins in place of the instructions. For the
+      port, it's its `fake-rdrand` feature. The loops around the instructions and the
+      AES path are each side's own, so they're compared too.
 
-    The comparison covers what's fed to the kernel, the messages, the statistics on
-    `SIGUSR1`, shutting down on `SIGTERM`, and exit status.
+    The comparison covers exit status, stderr, syslog, what's fed to the kernel and
+    the files left behind. A run stopped by a signal while it's busy is compared up to
+    where the shorter one ends, plus its shutdown messages.
 - **Hostile input:** sources that return short reads, errors, end-of-file or
   stuck bytes, a FIFO that closes, oversized and malformed options, and an unreadable or
   missing random device.
-- **Root on a test VM:**
-  - the real `/dev/random` and capabilities
-  - `--drop-privileges`
+- **Root on a test VM (phase 3):**
+  - the real `/dev/random`
   - the init script with hydra's configuration
   - the packaging rehearsal
 
@@ -127,7 +157,7 @@ everything they do:
 
 1. **Groundwork, `rngtest` and `randstat` (done, 2026-12-08):** the workspace, the reference harness, `argp`
    through FFI, `fips.c` and `stats.c`, then `rngtest` and `randstat` complete.
-2. **`rngd`:**
+2. **`rngd` (done, 2026-12-08):**
    - the options and `-O` parsing, the source table and `-l`
    - the `hwrng`, `tpm`, `rdrand` (with the libcrypto AES whitening) and `namedpipe`
      sources

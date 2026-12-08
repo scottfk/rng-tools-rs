@@ -16,8 +16,17 @@ name = "rngtest"
 path = "src/bin/rngtest.rs"
 
 [[bin]]
+name = "rngd"
+path = "src/bin/rngd.rs"
+
+[[bin]]
 name = "randstat"
 path = "src/bin/randstat.rs"
+
+[features]
+# For the differential tests only: CPUID, RDRAND and RDSEED come from a preloaded
+# tests/tools/fakerdrand.c (see src/sys/cpu.rs).
+fake-rdrand = []
 
 [dependencies]
 libc.workspace = true
